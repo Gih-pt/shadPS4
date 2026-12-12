@@ -2748,7 +2748,7 @@ KernelError SysDynlibGetInfoEx(Proc& process, s32 handle, u32 flags,
         return KernelError::Inval;
     }
 
-    std::scoped_lock lock{dl.sx_bind};
+    std::shared_lock lock{dl.sx_bind};
     const auto object_it = std::ranges::find(dl.objects, handle, &LibraryInfo::id);
     if (object_it == dl.objects.end()) {
         return KernelError::Srch;

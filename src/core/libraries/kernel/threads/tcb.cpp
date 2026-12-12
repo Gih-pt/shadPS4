@@ -3,6 +3,8 @@
 
 #include <cstdlib>
 #include <cstring>
+#include <shared_mutex>
+#include <vector>
 #include "common/alignment.h"
 #include "common/assert.h"
 #include "core/kernel/dynlib.h"
@@ -136,75 +138,100 @@ void* PS4_SYSV_ABI TlsGetAddr(TlsIndex* index) {
     auto& dl = Core::CurProc().p_dynlib;
     const auto module_index = index->ti_module;
     const auto offset = index->ti_offset;
-    std::scoped_lock lk{dl.sx_bind};
-
-    if (module_index == 0 || module_index > dl.tls_max) {
-        return nullptr;
-    }
-
-    const Core::LibraryInfo* module = nullptr;
-    for (const auto& obj : dl.objects) {
-        if (obj.tls.modid == module_index) {
-            module = &obj;
-            break;
-        }
-    }
-    if (!module) {
-        return nullptr;
-    }
 
     auto* tcb = Core::GetTcbBase();
     auto* dtv_table = tcb->tcb_dtv;
-    const u32 tls_generation = g_tls_generation.load();
-    if (dtv_table[0].counter != tls_generation) {
-        // Generation counter changed, a dynamic module was either loaded or unloaded.
-        const u32 old_num_dtvs = dtv_table[1].counter;
-        for (u32 i = 1; i <= old_num_dtvs; ++i) {
-            u8* ptr = dtv_table[i + 1].pointer;
-            if (!ptr) {
-                continue;
-            }
-            const bool still_loaded = std::ranges::any_of(
-                dl.objects, [i](const Core::LibraryInfo& obj) { return obj.tls.modid == i; });
-            if (!still_loaded) {
-                if (dl.heap_api && dl.heap_api->heap_free) {
-                    dl.heap_api->heap_free(ptr);
-                } else {
-                    std::free(ptr);
-                }
-                dtv_table[i + 1].pointer = nullptr;
+    if (dtv_table[0].counter == g_tls_generation.load() && module_index != 0 &&
+        module_index <= dtv_table[1].counter) {
+        if (u8* addr = dtv_table[module_index + 1].pointer) {
+            return addr + offset;
+        }
+    }
+
+    u32 tls_generation{};
+    u32 tls_max{};
+    VAddr image_virtual_addr{};
+    u32 init_image_size{};
+    u32 image_size{};
+    std::vector<u8*> stale_blocks;
+    {
+        std::shared_lock lk{dl.sx_bind};
+
+        if (module_index == 0 || module_index > dl.tls_max) {
+            return nullptr;
+        }
+
+        const Core::LibraryInfo* module = nullptr;
+        for (const auto& obj : dl.objects) {
+            if (obj.tls.modid == module_index) {
+                module = &obj;
+                break;
             }
         }
-        if (dl.tls_max != old_num_dtvs) {
-            auto* new_dtv_table = new Core::DtvEntry[dl.tls_max + 2]{};
-            const u32 copy_count = std::min(old_num_dtvs, dl.tls_max);
+        if (!module) {
+            return nullptr;
+        }
+
+        tls_generation = g_tls_generation.load();
+        tls_max = dl.tls_max;
+        image_virtual_addr = module->tls.image_virtual_addr;
+        init_image_size = module->tls.init_image_size;
+        image_size = module->tls.image_size;
+
+        if (dtv_table[0].counter != tls_generation) {
+            // Generation counter changed, a dynamic module was either loaded or unloaded.
+            const u32 old_num_dtvs = dtv_table[1].counter;
+            for (u32 i = 1; i <= old_num_dtvs; ++i) {
+                u8* ptr = dtv_table[i + 1].pointer;
+                if (!ptr) {
+                    continue;
+                }
+                const bool still_loaded = std::ranges::any_of(
+                    dl.objects, [i](const Core::LibraryInfo& obj) { return obj.tls.modid == i; });
+                if (!still_loaded) {
+                    stale_blocks.push_back(ptr);
+                    dtv_table[i + 1].pointer = nullptr;
+                }
+            }
+        }
+    }
+
+    if (dtv_table[0].counter != tls_generation) {
+        const u32 old_num_dtvs = dtv_table[1].counter;
+        if (tls_max != old_num_dtvs) {
+            auto* new_dtv_table = new Core::DtvEntry[tls_max + 2]{};
+            const u32 copy_count = std::min<u32>(old_num_dtvs, tls_max);
             std::memcpy(new_dtv_table + 2, dtv_table + 2, copy_count * sizeof(Core::DtvEntry));
             new_dtv_table[0].counter = tls_generation;
-            new_dtv_table[1].counter = dl.tls_max;
+            new_dtv_table[1].counter = tls_max;
             delete[] dtv_table;
 
             // Update TCB pointer.
             tcb->tcb_dtv = new_dtv_table;
-            dtv_table = new_dtv_table;
         } else {
             dtv_table[0].counter = tls_generation;
         }
     }
 
-    u8* addr = dtv_table[module_index + 1].pointer;
+    // The application heap must never be entered while holding the bind lock, as the heap itself
+    // can require TLS and thus the same lock from another thread.
+    for (u8* ptr : stale_blocks) {
+        FreeTls(dl, ptr);
+    }
+
+    u8* addr = tcb->tcb_dtv[module_index + 1].pointer;
     if (!addr) {
         // LibraryInfo was just loaded by above code. Allocate TLS block for it.
-        const u32 init_image_size = module->tls.init_image_size;
         u8* dest{};
         if (dl.heap_api && dl.heap_api->heap_malloc) {
-            dest = reinterpret_cast<u8*>(dl.heap_api->heap_malloc(module->tls.image_size));
+            dest = reinterpret_cast<u8*>(dl.heap_api->heap_malloc(image_size));
         } else {
-            dest = reinterpret_cast<u8*>(std::malloc(module->tls.image_size));
+            dest = reinterpret_cast<u8*>(std::malloc(image_size));
         }
-        const u8* src = reinterpret_cast<const u8*>(module->tls.image_virtual_addr);
+        const u8* src = reinterpret_cast<const u8*>(image_virtual_addr);
         std::memcpy(dest, src, init_image_size);
-        std::memset(dest + init_image_size, 0, module->tls.image_size - init_image_size);
-        dtv_table[module_index + 1].pointer = dest;
+        std::memset(dest + init_image_size, 0, image_size - init_image_size);
+        tcb->tcb_dtv[module_index + 1].pointer = dest;
         addr = dest;
     }
     return addr + offset;
